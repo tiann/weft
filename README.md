@@ -1,5 +1,7 @@
 # Weft
 
+> 简体中文简介：看清你的一天到底花在哪了，数据不外发、不上传
+
 **See where your day actually went, without sending it anywhere.**
 
 [weftapp.org](https://weftapp.org) · [中文](https://weftapp.org/zh/)
