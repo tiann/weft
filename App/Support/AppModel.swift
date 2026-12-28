@@ -48,6 +48,8 @@ final class AppModel {
     var page: Page = .today
     /// The day the Today page shows; Reports sets it to drill into a day.
     var day = Calendar.current.startOfDay(for: .now)
+    /// The current day as of the last day change, to tell whether `day` was following it.
+    @ObservationIgnored private var today = Calendar.current.startOfDay(for: .now)
     /// Set by a view that has access to `openWindow`.
     @ObservationIgnored var openDashboard: (() -> Void)?
     var accessibilityGranted = SystemProbe.isAccessibilityTrusted
@@ -94,6 +96,20 @@ final class AppModel {
         classifier.retryPending()
         describeTimeEntriesPeriodically()
         addUpRecentDays()
+        followDayChanges()
+    }
+
+    /// Moves the Today page on to the new day at midnight, or on waking if the Mac slept
+    /// through it, unless it shows an earlier day the user went to.
+    private func followDayChanges() {
+        Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .NSCalendarDayChanged) {
+                guard let self else { return }
+                let wasShowingToday = day == today
+                today = Calendar.current.startOfDay(for: .now)
+                if wasShowingToday { day = today }
+            }
+        }
     }
 
     /// Adds up the last two months in the background once launch is over, so Reports opens on
