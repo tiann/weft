@@ -36,6 +36,7 @@ struct AgentStoreHarness {
 
         // Sessions from before projects, as Maintenance files them at launch.
         Projects.assign(modelContext: context)
+        Projects.mergeWorktrees(modelContext: context)
         let projects = Dictionary(try context.fetch(FetchDescriptor<Project>()).map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
         let sessionProjects = Dictionary(try context.fetch(FetchDescriptor<AgentSession>()).map { ($0.key, $0.projectKey) },
                                          uniquingKeysWith: { first, _ in first })

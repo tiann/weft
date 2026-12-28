@@ -77,6 +77,19 @@ struct ProjectResolverTests {
         #expect(resolve(tree)?.path == main)
     }
 
+    @Test func aWorktreeThatCantBeReadIsKnownByItsPath() throws {
+        let main = try repository("home/dev/weft", remote: "git@github.com:tiann/weft.git")
+        #expect(resolve(root + "/home/dev/weft-worktrees/1220-ccfa")?.path == main)
+        #expect(resolve(root + "/home/dev/weft-worktrees/1220-ccfa/Packages")?.key == "git:github.com/tiann/weft")
+
+        func remote(_ path: String) -> String? { resolver.resolve(path: path, host: "mini")?.key }
+        #expect(remote("/Users/me/dev/weft-worktrees/1227-1429") == "folder:mini:/Users/me/dev/weft")
+        #expect(remote("/Users/me/dev/weft/.claude/worktrees/x") == "folder:mini:/Users/me/dev/weft")
+        #expect(remote("/Users/me/dev/weft/.worktrees/x/src") == "folder:mini:/Users/me/dev/weft")
+        #expect(remote("/Users/me/dev/git-worktrees") == "folder:mini:/Users/me/dev/git-worktrees")
+        #expect(remote("/Users/me/worktrees/x") == "folder:mini:/Users/me/worktrees/x")
+    }
+
     @Test func aSubmoduleIsItsOwnProject() throws {
         let outer = try repository("home/dev/app", remote: "git@github.com:me/app.git")
         let module = try folder("home/dev/app/vendor/lib")
@@ -180,6 +193,51 @@ struct ProjectAssignmentTests {
         #expect(a.projectKey == "kept")
         #expect(f.projectKey == "folder:/Users/me/dev/gone-project")
         #expect(try context.fetchCount(FetchDescriptor<Project>()) == 2)
+    }
+}
+
+@MainActor
+struct ProjectMergeTests {
+    @Test func worktreesFiledAsProjectsJoinTheirRepository() throws {
+        let container = try WeftSchema.makeContainer(inMemory: true)
+        let context = container.mainContext
+        var slot = 0
+        func project(_ path: String, host: String? = nil, remote: String? = nil) -> String {
+            let key = remote.map { "git:\($0)" } ?? "folder:" + (host.map { $0 + ":" } ?? "") + path
+            context.insert(Project(ProjectIdentity(key: key, name: (path as NSString).lastPathComponent, path: path,
+                                                   remote: remote, host: host), colorSlot: slot))
+            slot += 1
+            let session = AgentSession(key: "s:" + key, source: .hapi, flavor: "claude", agentSessionID: key, lastActivity: .now)
+            session.projectPath = path
+            session.host = host
+            session.projectKey = key
+            context.insert(session)
+            return key
+        }
+        let main = project("/Users/me/dev/app", remote: "github.com/me/app")
+        let elsewhere = project("/Users/me/app-wt-audio")
+        let mini = project("/Users/me/dev/app", host: "mini")
+        let tree = project("/Users/me/dev/app-worktrees/1227", host: "mini")
+        let named = project("/Users/me/dev/app-wt-video", host: "mini")
+        let nested = project("/Users/me/dev/app-wt-video-worktrees/1", host: "mini")
+        let orphan = project("/srv/lib-worktrees/1", host: "debian")
+        let unknown = project("/srv/other-wt-x", host: "debian")
+        try context.save()
+
+        let resolver = ProjectResolver(home: "/Users/me")
+        for _ in 0..<2 {
+            Projects.mergeWorktrees(modelContext: context, resolver: resolver)
+            let filed = Dictionary(uniqueKeysWithValues: try context.fetch(FetchDescriptor<AgentSession>())
+                .map { ($0.agentSessionID, $0.projectKey) })
+            #expect(filed[main] == main)
+            #expect(filed[elsewhere] == main)
+            for key in [mini, tree, named, nested] { #expect(filed[key] == mini) }
+            #expect(filed[orphan] == "folder:debian:/srv/lib")
+            #expect(filed[unknown] == unknown)
+            let projects = try context.fetch(FetchDescriptor<Project>())
+            #expect(Set(projects.map(\.key)) == [main, mini, "folder:debian:/srv/lib", unknown])
+            #expect(Set(projects.map(\.colorSlot)).count == 4)
+        }
     }
 }
 

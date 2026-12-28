@@ -32,8 +32,9 @@ public struct ProjectResolver: Sendable {
     public func resolve(path: String, host: String?) -> ProjectIdentity? {
         if let host {
             let folder = Self.trimmed(path)
-            guard !Self.isScratch(folder, home: nil, temporary: Self.temporaryFolders) else { return nil }
-            return ProjectIdentity(key: "folder:\(host):\(folder)", name: Self.name(folder), path: folder, host: host)
+            let main = Self.mainCheckout(ofWorktree: folder) ?? folder
+            guard !Self.isScratch(main, home: nil, temporary: Self.temporaryFolders) else { return nil }
+            return ProjectIdentity(key: "folder:\(host):\(main)", name: Self.name(main), path: main, host: host)
         }
         let folder = Self.trimmed((path as NSString).standardizingPath)
         if let repository = repository(containing: folder) {
@@ -45,6 +46,8 @@ public struct ProjectResolver: Sendable {
             guard !isScratch(repository.root) else { return nil }
             return ProjectIdentity(key: "folder:\(repository.root)", name: Self.name(repository.root), path: repository.root)
         }
+        // A removed worktree next to its repository.
+        if let main = Self.mainCheckout(ofWorktree: folder) { return resolve(path: main, host: nil) }
         guard !isScratch(folder) else { return nil }
         return ProjectIdentity(key: "folder:\(folder)", name: Self.name(folder), path: folder)
     }
@@ -158,6 +161,34 @@ public struct ProjectResolver: Sendable {
         return "\(host.lowercased())/\(path)"
     }
 
+    // MARK: Worktrees by path
+
+    /// The main checkout of a worktree that can't be looked into, going by where tools put
+    /// them: `<repo>-worktrees/<name>` (HAPI), `<repo>/.claude/worktrees/<name>` (Claude Code)
+    /// and `<repo>/.worktrees/<name>`. Nil for any other folder.
+    static func mainCheckout(ofWorktree path: String) -> String? {
+        let parts = path.components(separatedBy: "/")
+        // The last part would be the folder of worktrees itself, or a project named like one.
+        for (index, part) in parts.enumerated().dropLast() where index > 0 {
+            let parent = parts[..<index].joined(separator: "/")
+            if part.hasSuffix("-worktrees"), part != "-worktrees" {
+                return parent + "/" + part.dropLast("-worktrees".count)
+            }
+            if part == ".worktrees", !parent.isEmpty { return parent }
+            if part == "worktrees", parts[index - 1] == ".claude", index > 2 {
+                return parts[..<(index - 1)].joined(separator: "/")
+            }
+        }
+        return nil
+    }
+
+    /// `repo` for a folder named `repo-wt-feature`, a common way to name worktrees by hand.
+    static func repositoryName(ofWorktreeNamed name: String) -> String? {
+        guard let marker = name.range(of: "-wt-"), marker.lowerBound > name.startIndex,
+              marker.upperBound < name.endIndex else { return nil }
+        return String(name[..<marker.lowerBound])
+    }
+
     // MARK: Folders
 
     private static func trimmed(_ path: String) -> String {
@@ -189,7 +220,8 @@ public struct ProjectResolver: Sendable {
 @MainActor
 public enum Projects {
     /// Works out the project of every session that has a folder but no project yet. Done
-    /// once per session, so a project stays the same after its folder is removed.
+    /// once per session, so a project stays the same after its folder is removed; only
+    /// `mergeWorktrees` moves sessions later.
     public static func assign(modelContext: ModelContext, resolver: ProjectResolver = ProjectResolver()) {
         let sessions = (try? modelContext.fetch(FetchDescriptor<AgentSession>(
             predicate: #Predicate { $0.projectKey == nil && $0.projectPath != nil }))) ?? []
@@ -201,7 +233,9 @@ public enum Projects {
             guard let path = session.projectPath, !path.isEmpty else { continue }
             let lookup = "\(session.host ?? "")\u{0}\(path)"
             let identity = resolved[lookup] ?? {
-                let identity = resolver.resolve(path: path, host: session.host)
+                let identity = resolver.resolve(path: path, host: session.host).map {
+                    mainProject(of: $0, in: projects.values) ?? $0
+                }
                 resolved[lookup] = identity
                 return identity
             }()
@@ -209,13 +243,58 @@ public enum Projects {
                 session.projectKey = Project.none
                 continue
             }
-            if projects[identity.key] == nil {
-                let project = Project(identity, colorSlot: projects.count)
-                modelContext.insert(project)
-                projects[identity.key] = project
-            }
+            add(identity, to: &projects, modelContext: modelContext)
             session.projectKey = identity.key
         }
         try? modelContext.save()
+    }
+
+    /// Moves the sessions of projects that turn out to be a worktree of another one, or a
+    /// checkout that has since been given a remote, and removes the project left empty. Never
+    /// moves sessions just because a folder is gone.
+    public static func mergeWorktrees(modelContext: ModelContext, resolver: ProjectResolver = ProjectResolver()) {
+        let existing = (try? modelContext.fetch(FetchDescriptor<Project>(sortBy: [SortDescriptor(\.colorSlot)]))) ?? []
+        var projects = Dictionary(existing.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        for project in existing where project.remote == nil {
+            guard let resolved = resolver.resolve(path: project.path, host: project.host) else { continue }
+            let main = mainProject(of: resolved, in: projects.values)
+            guard main != nil || resolved.remote != nil || ProjectResolver.mainCheckout(ofWorktree: project.path) != nil
+            else { continue }
+            let identity = main ?? resolved
+            let old = project.key
+            guard identity.key != old,
+                  let sessions = try? modelContext.fetch(FetchDescriptor<AgentSession>(
+                      predicate: #Predicate { $0.projectKey == old })) else { continue }
+            add(identity, to: &projects, modelContext: modelContext)
+            for session in sessions { session.projectKey = identity.key }
+            projects[old] = nil
+            modelContext.delete(project)
+        }
+        if modelContext.hasChanges { try? modelContext.save() }
+    }
+
+    private static func add(_ identity: ProjectIdentity, to projects: inout [String: Project], modelContext: ModelContext) {
+        guard projects[identity.key] == nil else { return }
+        // Not the count: merged projects leave gaps.
+        let slot = (projects.values.map(\.colorSlot).max() ?? -1) + 1
+        let project = Project(identity, colorSlot: slot)
+        modelContext.insert(project)
+        projects[identity.key] = project
+    }
+
+    /// The known project a folder named `repo-wt-feature` is a worktree of. The name alone
+    /// proves little, so there has to be a `repo` on the same machine: the one next to it, or
+    /// else the only one with a remote.
+    private static func mainProject(of identity: ProjectIdentity, in projects: some Collection<Project>) -> ProjectIdentity? {
+        guard identity.remote == nil,
+              let name = ProjectResolver.repositoryName(ofWorktreeNamed: (identity.path as NSString).lastPathComponent)
+        else { return nil }
+        let named = projects.filter { $0.host == identity.host && ($0.path as NSString).lastPathComponent == name }
+        let sibling = ((identity.path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(name)
+        let siblings = named.filter { $0.path == sibling }
+        let withRemote = named.filter { $0.remote != nil }
+        guard let main = siblings.first(where: { $0.remote != nil }) ?? siblings.first
+            ?? (withRemote.count == 1 ? withRemote.first : nil) else { return nil }
+        return ProjectIdentity(key: main.key, name: main.name, path: main.path, remote: main.remote, host: main.host)
     }
 }

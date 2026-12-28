@@ -35,5 +35,7 @@ public enum Maintenance {
 
         // Sessions from before projects, while their folders are still there.
         Projects.assign(modelContext: modelContext)
+        // Worktrees that were filed as projects of their own.
+        Projects.mergeWorktrees(modelContext: modelContext)
     }
 }
